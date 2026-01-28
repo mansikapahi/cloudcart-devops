@@ -1,0 +1,96 @@
+# =============================================================================
+# CloudCart API - Kubernetes Deployment
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudcart-api
+  labels:
+    app: cloudcart-api
+spec:
+  replicas: 2  # Minimum for HA
+  selector:
+    matchLabels:
+      app: cloudcart-api
+  template:
+    metadata:
+      labels:
+        app: cloudcart-api
+    spec:
+      containers:
+        - name: api
+          image: ${ACR_LOGIN_SERVER}/cloudcart-api:${IMAGE_TAG}
+          ports:
+            - containerPort: 5000
+          env:
+            - name: PORT
+              value: "5000"
+            - name: REDIS_HOST
+              value: "redis-service"
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "256Mi"
+              cpu: "500m"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 5000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      # Don't run as root
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+---
+# =============================================================================
+# Service - ClusterIP for internal access
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: cloudcart-api-service
+spec:
+  selector:
+    app: cloudcart-api
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 5000
+  type: ClusterIP
+---
+# =============================================================================
+# Horizontal Pod Autoscaler
+# =============================================================================
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: cloudcart-api-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: cloudcart-api
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80

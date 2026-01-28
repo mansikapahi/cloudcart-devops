@@ -1,0 +1,75 @@
+# =============================================================================
+# CloudCart - Local Development Environment
+# =============================================================================
+# Design Decisions:
+# - Separate network for service isolation
+# - Volume mounts for hot-reload during development
+# - Redis included for future caching implementation
+# - Health checks to ensure service readiness
+# - Environment variables for configuration
+# =============================================================================
+
+services:
+  # ---------------------------------------------------------------------------
+  # Order API Service
+  # ---------------------------------------------------------------------------
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cloudcart-api
+    ports:
+      - "5000:5000"
+    environment:
+      - FLASK_ENV=development
+      - PORT=5000
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    volumes:
+      # Mount source code for development hot-reload
+      # In production, code is baked into the image
+      - ./app.py:/app/app.py:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - cloudcart-network
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Redis Service (for future caching)
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: cloudcart-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      # Persist Redis data across container restarts
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    networks:
+      - cloudcart-network
+    restart: unless-stopped
+
+# =============================================================================
+# Networks
+# =============================================================================
+# Bridge network allows containers to communicate by service name
+# e.g., api can reach redis at hostname "redis"
+networks:
+  cloudcart-network:
+    driver: bridge
+
+# =============================================================================
+# Volumes
+# =============================================================================
+# Named volume for Redis persistence
+volumes:
+  redis-data:
+    driver: local

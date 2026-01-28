@@ -1,0 +1,285 @@
+# =============================================================================
+# CloudCart - Continuous Deployment Pipeline
+# =============================================================================
+# Implements blue-green deployment strategy
+# - Staging: Auto-deploy on merge to develop
+# - Production: Deploy on merge to main with manual approval
+# =============================================================================
+
+name: Deploy Pipeline
+
+on:
+  push:
+    branches:
+      - develop
+      - main
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environment to deploy to"
+        required: true
+        default: "staging"
+        type: choice
+        options:
+          - staging
+          - production
+      rollback:
+        description: "Rollback to previous version"
+        required: false
+        default: false
+        type: boolean
+
+env:
+  REGISTRY: cloudcartprodacr.azurecr.io
+  IMAGE_NAME: cloudcart-api
+  AKS_CLUSTER: cloudcart-prod-aks
+  AKS_RESOURCE_GROUP: cloudcart-prod-rg
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Deploy to Staging (automatic on develop branch)
+  # ---------------------------------------------------------------------------
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/develop' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'staging')
+    environment:
+      name: staging
+      url: https://staging.cloudcart.example.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Get AKS credentials
+        run: |
+          az aks get-credentials \
+            --resource-group ${{ env.AKS_RESOURCE_GROUP }} \
+            --name ${{ env.AKS_CLUSTER }} \
+            --overwrite-existing
+
+      - name: Deploy to Staging (Blue-Green)
+        run: |
+          # Set image tag
+          IMAGE_TAG=${{ github.sha }}
+          
+          # Deploy to "green" slot
+          kubectl set image deployment/cloudcart-api-green \
+            api=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${IMAGE_TAG} \
+            -n staging || \
+          kubectl apply -f - <<EOF
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: cloudcart-api-green
+            namespace: staging
+          spec:
+            replicas: 2
+            selector:
+              matchLabels:
+                app: cloudcart-api
+                slot: green
+            template:
+              metadata:
+                labels:
+                  app: cloudcart-api
+                  slot: green
+              spec:
+                containers:
+                - name: api
+                  image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${IMAGE_TAG}
+                  ports:
+                  - containerPort: 5000
+                  livenessProbe:
+                    httpGet:
+                      path: /health
+                      port: 5000
+                    initialDelaySeconds: 10
+                    periodSeconds: 30
+                  readinessProbe:
+                    httpGet:
+                      path: /ready
+                      port: 5000
+                    initialDelaySeconds: 5
+                    periodSeconds: 10
+          EOF
+
+      - name: Wait for deployment
+        run: |
+          kubectl rollout status deployment/cloudcart-api-green -n staging --timeout=300s
+
+      - name: Run smoke tests
+        run: |
+          # Get green service endpoint
+          GREEN_IP=$(kubectl get svc cloudcart-api-green -n staging -o jsonpath='{.status.loadBalancer.ingress[0].ip}' || echo "")
+          
+          if [ -n "$GREEN_IP" ]; then
+            # Test health endpoint
+            curl -f http://${GREEN_IP}/health || exit 1
+            # Test ready endpoint
+            curl -f http://${GREEN_IP}/ready || exit 1
+            echo "Smoke tests passed!"
+          else
+            echo "Using internal testing..."
+            kubectl exec -n staging deploy/cloudcart-api-green -- curl -f http://localhost:5000/health
+          fi
+
+      - name: Switch traffic to green
+        run: |
+          # Update service selector to point to green
+          kubectl patch svc cloudcart-api -n staging \
+            -p '{"spec":{"selector":{"slot":"green"}}}'
+          echo "Traffic switched to green deployment"
+
+      - name: Notify deployment success
+        if: success()
+        run: |
+          echo "✅ Staging deployment successful!"
+          echo "Image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}"
+
+  # ---------------------------------------------------------------------------
+  # Deploy to Production (requires approval)
+  # ---------------------------------------------------------------------------
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'production')
+    environment:
+      name: production
+      url: https://cloudcart.example.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Get AKS credentials
+        run: |
+          az aks get-credentials \
+            --resource-group ${{ env.AKS_RESOURCE_GROUP }} \
+            --name ${{ env.AKS_CLUSTER }} \
+            --overwrite-existing
+
+      - name: Backup current deployment
+        run: |
+          # Save current deployment for rollback
+          kubectl get deployment cloudcart-api -n production -o yaml > /tmp/backup-deployment.yaml || true
+          echo "Current deployment backed up"
+
+      - name: Deploy to Production (Blue-Green)
+        run: |
+          IMAGE_TAG=${{ github.sha }}
+          
+          # Deploy to "green" slot
+          kubectl set image deployment/cloudcart-api-green \
+            api=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${IMAGE_TAG} \
+            -n production || \
+          kubectl apply -f - <<EOF
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: cloudcart-api-green
+            namespace: production
+          spec:
+            replicas: 2
+            selector:
+              matchLabels:
+                app: cloudcart-api
+                slot: green
+            template:
+              metadata:
+                labels:
+                  app: cloudcart-api
+                  slot: green
+              spec:
+                containers:
+                - name: api
+                  image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${IMAGE_TAG}
+                  ports:
+                  - containerPort: 5000
+                  resources:
+                    requests:
+                      memory: "128Mi"
+                      cpu: "100m"
+                    limits:
+                      memory: "256Mi"
+                      cpu: "500m"
+                  livenessProbe:
+                    httpGet:
+                      path: /health
+                      port: 5000
+                    initialDelaySeconds: 10
+                    periodSeconds: 30
+                  readinessProbe:
+                    httpGet:
+                      path: /ready
+                      port: 5000
+                    initialDelaySeconds: 5
+                    periodSeconds: 10
+          EOF
+
+      - name: Wait for deployment
+        run: |
+          kubectl rollout status deployment/cloudcart-api-green -n production --timeout=300s
+
+      - name: Run smoke tests
+        run: |
+          kubectl exec -n production deploy/cloudcart-api-green -- curl -f http://localhost:5000/health
+          kubectl exec -n production deploy/cloudcart-api-green -- curl -f http://localhost:5000/ready
+          echo "Smoke tests passed!"
+
+      - name: Switch traffic to green
+        run: |
+          kubectl patch svc cloudcart-api -n production \
+            -p '{"spec":{"selector":{"slot":"green"}}}'
+          echo "Traffic switched to green deployment"
+
+      - name: Tag release
+        run: |
+          echo "Production deployment complete"
+          echo "Image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}"
+
+  # ---------------------------------------------------------------------------
+  # Rollback Job (manual trigger)
+  # ---------------------------------------------------------------------------
+  rollback:
+    name: Rollback Deployment
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.rollback == 'true'
+    environment:
+      name: ${{ github.event.inputs.environment }}
+    steps:
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Get AKS credentials
+        run: |
+          az aks get-credentials \
+            --resource-group ${{ env.AKS_RESOURCE_GROUP }} \
+            --name ${{ env.AKS_CLUSTER }} \
+            --overwrite-existing
+
+      - name: Rollback to blue slot
+        run: |
+          NAMESPACE=${{ github.event.inputs.environment }}
+          
+          # Switch traffic back to blue (previous stable version)
+          kubectl patch svc cloudcart-api -n ${NAMESPACE} \
+            -p '{"spec":{"selector":{"slot":"blue"}}}'
+          
+          echo "✅ Rolled back to previous version (blue slot)"
+
+      - name: Verify rollback
+        run: |
+          NAMESPACE=${{ github.event.inputs.environment }}
+          kubectl get pods -n ${NAMESPACE} -l app=cloudcart-api
+          kubectl get svc -n ${NAMESPACE} cloudcart-api -o wide

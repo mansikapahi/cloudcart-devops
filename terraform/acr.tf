@@ -1,0 +1,13 @@
+# =============================================================================
+# Azure Container Registry
+# =============================================================================
+
+resource "azurerm_container_registry" "main" {
+  name                = "${var.project_name}${var.environment}acr" # Must be globally unique, alphanumeric only
+  resource_group_name = azurerm_resource_group.main.name
+  location            = azurerm_resource_group.main.location
+  sku                 = var.acr_sku
+  admin_enabled       = false # Use managed identity instead
+
+  tags = local.common_tags
+}
