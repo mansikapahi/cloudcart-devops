@@ -144,6 +144,7 @@ To estimate costs, consider:
 4. **Tools**:
    - [Azure Pricing Calculator](https://azure.microsoft.com/pricing/calculator/)
    - [Infracost](https://www.infracost.io/) for Terraform cost estimation
+   - [Yasu Cloud](https://yasu.cloud/)
    - Azure Cost Management for actual spend tracking
 
 ### Rough Estimate (West Europe)
